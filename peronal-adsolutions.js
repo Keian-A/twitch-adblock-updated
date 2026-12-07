@@ -42,9 +42,11 @@ twitch-videoad.js text/javascript
         scope.PlayerBufferingMinRepeatDelay = 8000;// Minimum delay (in milliseconds) between each pause/play (this is to avoid over pressing pause/play when there are genuine buffering problems)
         scope.PlayerBufferingPrerollCheckEnabled = false;// Enable this if you're getting an immediate pause/play/reload as you open a stream (which is causing the stream to take longer to load). One problem with this being true is that it can cause the player to get stuck in some instances requiring the user to press pause/play
         scope.PlayerBufferingPrerollCheckOffset = 5;// How far the stream need to move before doing the buffering mitigation (depends on PlayerBufferingPrerollCheckEnabled being true)
+        scope.PlayerBufferingEscalateToReload = true;// If true, a stall that pause/play didn't fix (video genuinely not advancing) gets a full player reload on the next attempt. Set to false to only ever use pause/play
         scope.PlayerBufferingEscalateWindow = 30000;// If a pause/play didn't get the player moving again within this window (in milliseconds), the next attempt does a full player reload instead
-        scope.BackupRequestTimeout = 3000;// Max time (in milliseconds) for any single backup stream request (access token / playlist) before giving up on it
-        scope.BackupSearchTimeLimit = 6000;// Max total time (in milliseconds) spent searching backup player types for an ad-free stream before falling back to ad stripping
+        scope.BackupRequestTimeout = 5000;// How long (in milliseconds) a playlist request waits on a single backup stream request before moving on (slow requests keep running in the background and are used on the next poll)
+        scope.BackupRequestHardTimeout = 20000;// Hard limit (in milliseconds) after which a backup stream request is abandoned entirely (only a safety net against requests that never finish)
+        scope.BackupSearchTimeLimit = 10000;// Max total time (in milliseconds) spent searching backup player types for an ad-free stream before falling back to ad stripping
         scope.V2API = false;
         scope.IsAdStrippingEnabled = true;
         scope.AdSegmentCache = new Map();
@@ -540,19 +542,42 @@ twitch-videoad.js text/javascript
                     let encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType];
                     if (!encodingsM3u8) {
                         isFreshM3u8 = true;
-                        try {
-                            const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType);
-                            if (accessTokenResponse.status === 200) {
-                                const accessToken = await accessTokenResponse.json();
-                                const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
-                                urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
-                                urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
-                                const encodingsM3u8Response = await fetchTextWithTimeout(realFetch, urlInfo.href, BackupRequestTimeout);
-                                if (encodingsM3u8Response.status === 200 && encodingsM3u8Response.text) {
-                                    encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = encodingsM3u8Response.text;
+                        // Fetch the backup encodings (access token + usher). If this is slow we stop waiting on it (so the playlist isn't blocked),
+                        // but the request keeps running in the background and fills the cache for the next playlist poll (~2s later).
+                        // Abandoning slow requests outright caused every poll to fall back to ad stripping (black screen / buffering).
+                        if (!streamInfo.BackupEncodingsPending) {
+                            streamInfo.BackupEncodingsPending = [];
+                        }
+                        let pendingEncodings = streamInfo.BackupEncodingsPending[playerType];
+                        if (!pendingEncodings) {
+                            pendingEncodings = streamInfo.BackupEncodingsPending[playerType] = (async () => {
+                                try {
+                                    const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType);
+                                    if (accessTokenResponse.status === 200) {
+                                        const accessToken = await accessTokenResponse.json();
+                                        const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
+                                        urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
+                                        urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
+                                        const encodingsM3u8Response = await fetchTextWithTimeout(realFetch, urlInfo.href, BackupRequestHardTimeout);
+                                        if (encodingsM3u8Response.status === 200 && encodingsM3u8Response.text) {
+                                            return encodingsM3u8Response.text;
+                                        }
+                                    }
+                                } catch (err) {}
+                                return null;
+                            })().then((result) => {
+                                if (result) {
+                                    streamInfo.BackupEncodingsM3U8Cache[playerType] = result;
                                 }
-                            }
-                        } catch (err) {}
+                                streamInfo.BackupEncodingsPending[playerType] = null;
+                                return result;
+                            });
+                        }
+                        const waitTime = Math.max(0, Math.min(BackupRequestTimeout, backupSearchDeadline - Date.now()));
+                        encodingsM3u8 = await Promise.race([
+                            pendingEncodings,
+                            new Promise((resolve) => setTimeout(() => resolve(null), waitTime))
+                        ]);
                     }
                     if (encodingsM3u8) {
                         try {
@@ -696,7 +721,7 @@ twitch-videoad.js text/javascript
                     pendingFetchRequests.delete(requestId);
                     reject(new Error('gql request timed out'));
                 }
-            }, BackupRequestTimeout);
+            }, BackupRequestHardTimeout);
             pendingFetchRequests.set(requestId, {
                 resolve: (value) => { clearTimeout(timer); resolve(value); },
                 reject: (err) => { clearTimeout(timer); reject(err); }
@@ -716,7 +741,7 @@ twitch-videoad.js text/javascript
         bufferDuration: 0,
         numSame: 0,
         lastFixTime: 0,
-        lastFixPosition: null,
+        lastFixVideoTime: null,
         lastFixWasPausePlay: false,
         isLive: true
     };
@@ -764,17 +789,24 @@ twitch-videoad.js text/javascript
                         ) {
                             playerBufferState.numSame++;
                             if (playerBufferState.numSame == PlayerBufferingSameStateCount) {
-                                // If the previous pause/play didn't get the stream moving again, escalate to a full player reload
-                                const pausePlayDidNotHelp = playerBufferState.lastFixWasPausePlay &&
+                                // If the previous pause/play didn't get the stream moving again, escalate to a full player reload.
+                                // This is judged from the actual <video> element (not the player's internal position, which can sit still
+                                // during healthy low-latency playback) so a reload only happens when the picture is genuinely frozen.
+                                const video = player.getHTMLVideoElement?.();
+                                const videoTime = typeof video?.currentTime === 'number' ? video.currentTime : null;
+                                const isVideoStalled = video != null && video.readyState < 3;// < HAVE_FUTURE_DATA
+                                const pausePlayDidNotHelp = PlayerBufferingEscalateToReload &&
+                                    playerBufferState.lastFixWasPausePlay &&
                                     playerBufferState.lastFixTime > Date.now() - PlayerBufferingEscalateWindow &&
-                                    playerBufferState.lastFixPosition !== null &&
-                                    Math.abs(position - playerBufferState.lastFixPosition) < 1;
+                                    playerBufferState.lastFixVideoTime !== null && videoTime !== null &&
+                                    Math.abs(videoTime - playerBufferState.lastFixVideoTime) < 1 &&
+                                    isVideoStalled;
                                 const isReload = PlayerBufferingDoPlayerReload || pausePlayDidNotHelp;
                                 const isPausePlay = !isReload;
-                                console.log('Attempt to fix buffering (' + (isReload ? 'reload' : 'pause/play') + ') position:' + playerBufferState.position + ' bufferedPosition:' + playerBufferState.bufferedPosition + ' bufferDuration:' + playerBufferState.bufferDuration);
+                                console.log('Attempt to fix buffering (' + (isReload ? 'reload' : 'pause/play') + ') position:' + playerBufferState.position + ' bufferedPosition:' + playerBufferState.bufferedPosition + ' bufferDuration:' + playerBufferState.bufferDuration + ' videoTime:' + videoTime + ' readyState:' + video?.readyState);
                                 doTwitchPlayerTask(isPausePlay, isReload);
                                 playerBufferState.lastFixTime = Date.now();
-                                playerBufferState.lastFixPosition = position;
+                                playerBufferState.lastFixVideoTime = videoTime;
                                 playerBufferState.lastFixWasPausePlay = isPausePlay;
                                 playerBufferState.numSame = 0;
                             }
