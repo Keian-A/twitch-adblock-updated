@@ -42,12 +42,16 @@ twitch-videoad.js text/javascript
         scope.PlayerBufferingMinRepeatDelay = 8000;// Minimum delay (in milliseconds) between each pause/play (this is to avoid over pressing pause/play when there are genuine buffering problems)
         scope.PlayerBufferingPrerollCheckEnabled = false;// Enable this if you're getting an immediate pause/play/reload as you open a stream (which is causing the stream to take longer to load). One problem with this being true is that it can cause the player to get stuck in some instances requiring the user to press pause/play
         scope.PlayerBufferingPrerollCheckOffset = 5;// How far the stream need to move before doing the buffering mitigation (depends on PlayerBufferingPrerollCheckEnabled being true)
+        scope.PlayerBufferingEscalateWindow = 30000;// If a pause/play didn't get the player moving again within this window (in milliseconds), the next attempt does a full player reload instead
+        scope.BackupRequestTimeout = 3000;// Max time (in milliseconds) for any single backup stream request (access token / playlist) before giving up on it
+        scope.BackupSearchTimeLimit = 6000;// Max total time (in milliseconds) spent searching backup player types for an ad-free stream before falling back to ad stripping
         scope.V2API = false;
         scope.IsAdStrippingEnabled = true;
         scope.AdSegmentCache = new Map();
         scope.AllSegmentsAreAdSegments = false;
     }
     let isActivelyStrippingAds = false;
+    let lastStrippingUpdateTime = 0;
     let localStorageHookFailed = false;
     const twitchWorkers = [];
     const workerStringConflicts = [
@@ -122,6 +126,7 @@ twitch-videoad.js text/javascript
                 const newBlobStr = `
                     const pendingFetchRequests = new Map();
                     ${stripAdSegments.toString()}
+                    ${fetchTextWithTimeout.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${processM3U8.toString()}
                     ${hookWorkerFetch.toString()}
@@ -245,23 +250,19 @@ twitch-videoad.js text/javascript
                 }
                 url = url.trimEnd();
                 if (url.endsWith('m3u8')) {
-                    return new Promise(function(resolve, reject) {
-                        const processAfter = async function(response) {
-                            if (response.status === 200) {
-                                resolve(new Response(await processM3U8(url, await response.text(), realFetch)));
-                            } else {
-                                resolve(response);
-                            }
-                        };
-                        const send = function() {
-                            return realFetch(url, options).then(function(response) {
-                                processAfter(response);
-                            })['catch'](function(err) {
-                                reject(err);
-                            });
-                        };
-                        send();
-                    });
+                    // NOTE: Previously any exception thrown while processing the playlist left this promise unresolved forever,
+                    // which made the player wait indefinitely on the playlist (a frozen stream). Always hand back a playlist.
+                    const response = await realFetch(url, options);
+                    if (response.status !== 200) {
+                        return response;
+                    }
+                    const originalText = await response.text();
+                    try {
+                        return new Response(await processM3U8(url, originalText, realFetch));
+                    } catch (err) {
+                        console.error('processM3U8 failed, using original playlist: ' + err);
+                        return new Response(originalText);
+                    }
                 } else if (url.includes('/channel/hls/') && !url.includes('picture-by-picture')) {
                     V2API = url.includes('/api/v2/');
                     const channelName = (new URL(url)).pathname.match(/([^\/]+)(?=\.\w+$)/)[0];
@@ -271,95 +272,99 @@ twitch-videoad.js text/javascript
                         tempUrl.searchParams.delete('parent_domains');
                         url = tempUrl.toString();
                     }
-                    return new Promise(function(resolve, reject) {
-                        const processAfter = async function(response) {
-                            if (response.status == 200) {
-                                const encodingsM3u8 = await response.text();
-                                const serverTime = getServerTimeFromM3u8(encodingsM3u8);
-                                let streamInfo = StreamInfos[channelName];
-                                if (streamInfo != null && streamInfo.EncodingsM3U8 != null && (await realFetch(streamInfo.EncodingsM3U8.match(/^https:.*\.m3u8$/m)[0])).status !== 200) {
-                                    // The cached encodings are dead (the stream probably restarted)
-                                    streamInfo = null;
-                                }
-                                if (streamInfo == null || streamInfo.EncodingsM3U8 == null) {
-                                    StreamInfos[channelName] = streamInfo = {
-                                        ChannelName: channelName,
-                                        IsShowingAd: false,
-                                        LastPlayerReload: 0,
-                                        EncodingsM3U8: encodingsM3u8,
-                                        ModifiedM3U8: null,
-                                        IsUsingModifiedM3U8: false,
-                                        UsherParams: (new URL(url)).search,
-                                        RequestedAds: new Set(),
-                                        Urls: [],// xxx.m3u8 -> { Resolution: "284x160", FrameRate: 30.0 }
-                                        ResolutionList: [],
-                                        BackupEncodingsM3U8Cache: [],
-                                        ActiveBackupPlayerType: null,
-                                        IsMidroll: false,
-                                        IsStrippingAdSegments: false,
-                                        NumStrippedAdSegments: 0
-                                    };
-                                    const lines = encodingsM3u8.replaceAll('\r', '').split('\n');
-                                    for (let i = 0; i < lines.length - 1; i++) {
-                                        if (lines[i].startsWith('#EXT-X-STREAM-INF') && lines[i + 1].includes('.m3u8')) {
-                                            const attributes = parseAttributes(lines[i]);
-                                            const resolution = attributes['RESOLUTION'];
-                                            if (resolution) {
-                                                const resolutionInfo = {
-                                                    Resolution: resolution,
-                                                    FrameRate: attributes['FRAME-RATE'],
-                                                    Codecs: attributes['CODECS'],
-                                                    Url: lines[i + 1]
-                                                };
-                                                streamInfo.Urls[lines[i + 1]] = resolutionInfo;
-                                                streamInfo.ResolutionList.push(resolutionInfo);
-                                            }
-                                            StreamInfosByUrl[lines[i + 1]] = streamInfo;
-                                        }
-                                    }
-                                    const nonHevcResolutionList = streamInfo.ResolutionList.filter((element) => element.Codecs.startsWith('avc') || element.Codecs.startsWith('av0'));
-                                    if (AlwaysReloadPlayerOnAd || (nonHevcResolutionList.length > 0 && streamInfo.ResolutionList.some((element) => element.Codecs.startsWith('hev') || element.Codecs.startsWith('hvc')) && !SkipPlayerReloadOnHevc)) {
-                                        if (nonHevcResolutionList.length > 0) {
-                                            for (let i = 0; i < lines.length - 1; i++) {
-                                                if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
-                                                    const resSettings = parseAttributes(lines[i].substring(lines[i].indexOf(':') + 1));
-                                                    const codecsKey = 'CODECS';
-                                                    if (resSettings[codecsKey].startsWith('hev') || resSettings[codecsKey].startsWith('hvc')) {
-                                                        const oldResolution = resSettings['RESOLUTION'];
-                                                        const [targetWidth, targetHeight] = oldResolution.split('x').map(Number);
-                                                        const newResolutionInfo = nonHevcResolutionList.sort((a, b) => {
-                                                            // TODO: Take into account 'Frame-Rate' when sorting (i.e. 1080p60 vs 1080p30)
-                                                            const [streamWidthA, streamHeightA] = a.Resolution.split('x').map(Number);
-                                                            const [streamWidthB, streamHeightB] = b.Resolution.split('x').map(Number);
-                                                            return Math.abs((streamWidthA * streamHeightA) - (targetWidth * targetHeight)) - Math.abs((streamWidthB * streamHeightB) - (targetWidth * targetHeight));
-                                                        })[0];
-                                                        console.log('ModifiedM3U8 swap ' + resSettings[codecsKey] + ' to ' + newResolutionInfo.Codecs + ' oldRes:' + oldResolution + ' newRes:' + newResolutionInfo.Resolution);
-                                                        lines[i] = lines[i].replace(/CODECS="[^"]+"/, `CODECS="${newResolutionInfo.Codecs}"`);
-                                                        lines[i + 1] = newResolutionInfo.Url + ' '.repeat(i + 1);// The stream doesn't load unless each url line is unique
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (nonHevcResolutionList.length > 0 || AlwaysReloadPlayerOnAd) {
-                                            streamInfo.ModifiedM3U8 = lines.join('\n');
-                                        }
-                                    }
-                                }
-                                streamInfo.LastPlayerReload = Date.now();
-                                resolve(new Response(replaceServerTimeInM3u8(streamInfo.IsUsingModifiedM3U8 ? streamInfo.ModifiedM3U8 : streamInfo.EncodingsM3U8, serverTime)));
-                            } else {
-                                resolve(response);
+                    const response = await realFetch(url, options);
+                    if (response.status != 200) {
+                        return response;
+                    }
+                    const encodingsM3u8 = await response.text();
+                    try {
+                        const serverTime = getServerTimeFromM3u8(encodingsM3u8);
+                        let streamInfo = StreamInfos[channelName];
+                        if (streamInfo != null && streamInfo.EncodingsM3U8 != null) {
+                            // Check if the cached encodings are dead (the stream probably restarted). This request previously had
+                            // no timeout/error handling, so a slow or failed check could freeze the player after an ad reload.
+                            let isCachedEncodingsAlive = false;
+                            const cachedStreamUrl = streamInfo.EncodingsM3U8.match(/^https:.*\.m3u8$/m)?.[0];
+                            if (cachedStreamUrl) {
+                                try {
+                                    isCachedEncodingsAlive = (await fetchTextWithTimeout(realFetch, cachedStreamUrl, BackupRequestTimeout)).status === 200;
+                                } catch {}
                             }
-                        };
-                        const send = function() {
-                            return realFetch(url, options).then(function(response) {
-                                processAfter(response);
-                            })['catch'](function(err) {
-                                reject(err);
-                            });
-                        };
-                        send();
-                    });
+                            if (!isCachedEncodingsAlive) {
+                                streamInfo = null;
+                            }
+                        }
+                        if (streamInfo == null || streamInfo.EncodingsM3U8 == null) {
+                            StreamInfos[channelName] = streamInfo = {
+                                ChannelName: channelName,
+                                IsShowingAd: false,
+                                LastPlayerReload: 0,
+                                EncodingsM3U8: encodingsM3u8,
+                                ModifiedM3U8: null,
+                                IsUsingModifiedM3U8: false,
+                                UsherParams: (new URL(url)).search,
+                                RequestedAds: new Set(),
+                                Urls: [],// xxx.m3u8 -> { Resolution: "284x160", FrameRate: 30.0 }
+                                ResolutionList: [],
+                                BackupEncodingsM3U8Cache: [],
+                                ActiveBackupPlayerType: null,
+                                IsMidroll: false,
+                                IsStrippingAdSegments: false,
+                                NumStrippedAdSegments: 0
+                            };
+                            const lines = encodingsM3u8.replaceAll('\r', '').split('\n');
+                            for (let i = 0; i < lines.length - 1; i++) {
+                                if (lines[i].startsWith('#EXT-X-STREAM-INF') && lines[i + 1].includes('.m3u8')) {
+                                    const attributes = parseAttributes(lines[i]);
+                                    const resolution = attributes['RESOLUTION'];
+                                    if (resolution) {
+                                        const resolutionInfo = {
+                                            Resolution: resolution,
+                                            FrameRate: attributes['FRAME-RATE'],
+                                            Codecs: attributes['CODECS'],
+                                            Url: lines[i + 1]
+                                        };
+                                        streamInfo.Urls[lines[i + 1]] = resolutionInfo;
+                                        streamInfo.ResolutionList.push(resolutionInfo);
+                                    }
+                                    StreamInfosByUrl[lines[i + 1]] = streamInfo;
+                                }
+                            }
+                            const nonHevcResolutionList = streamInfo.ResolutionList.filter((element) => String(element.Codecs ?? '').startsWith('avc') || String(element.Codecs ?? '').startsWith('av0'));
+                            if (AlwaysReloadPlayerOnAd || (nonHevcResolutionList.length > 0 && streamInfo.ResolutionList.some((element) => String(element.Codecs ?? '').startsWith('hev') || String(element.Codecs ?? '').startsWith('hvc')) && !SkipPlayerReloadOnHevc)) {
+                                if (nonHevcResolutionList.length > 0) {
+                                    for (let i = 0; i < lines.length - 1; i++) {
+                                        if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+                                            const resSettings = parseAttributes(lines[i].substring(lines[i].indexOf(':') + 1));
+                                            const codecsKey = 'CODECS';
+                                            const codecs = String(resSettings[codecsKey] ?? '');
+                                            if (codecs.startsWith('hev') || codecs.startsWith('hvc')) {
+                                                const oldResolution = resSettings['RESOLUTION'];
+                                                const [targetWidth, targetHeight] = oldResolution.split('x').map(Number);
+                                                const newResolutionInfo = nonHevcResolutionList.sort((a, b) => {
+                                                    // TODO: Take into account 'Frame-Rate' when sorting (i.e. 1080p60 vs 1080p30)
+                                                    const [streamWidthA, streamHeightA] = a.Resolution.split('x').map(Number);
+                                                    const [streamWidthB, streamHeightB] = b.Resolution.split('x').map(Number);
+                                                    return Math.abs((streamWidthA * streamHeightA) - (targetWidth * targetHeight)) - Math.abs((streamWidthB * streamHeightB) - (targetWidth * targetHeight));
+                                                })[0];
+                                                console.log('ModifiedM3U8 swap ' + resSettings[codecsKey] + ' to ' + newResolutionInfo.Codecs + ' oldRes:' + oldResolution + ' newRes:' + newResolutionInfo.Resolution);
+                                                lines[i] = lines[i].replace(/CODECS="[^"]+"/, `CODECS="${newResolutionInfo.Codecs}"`);
+                                                lines[i + 1] = newResolutionInfo.Url + ' '.repeat(i + 1);// The stream doesn't load unless each url line is unique
+                                            }
+                                        }
+                                    }
+                                }
+                                if (nonHevcResolutionList.length > 0 || AlwaysReloadPlayerOnAd) {
+                                    streamInfo.ModifiedM3U8 = lines.join('\n');
+                                }
+                            }
+                        }
+                        streamInfo.LastPlayerReload = Date.now();
+                        return new Response(replaceServerTimeInM3u8(streamInfo.IsUsingModifiedM3U8 ? streamInfo.ModifiedM3U8 : streamInfo.EncodingsM3U8, serverTime));
+                    } catch (err) {
+                        console.error('Failed to process encodings m3u8, using original: ' + err);
+                        return new Response(encodingsM3u8);
+                    }
                 }
             }
             return realFetch.apply(this, arguments);
@@ -368,10 +373,22 @@ twitch-videoad.js text/javascript
     function getServerTimeFromM3u8(encodingsM3u8) {
         if (V2API) {
             const matches = encodingsM3u8.match(/#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="([^"]+)"/);
-            return matches.length > 1 ? matches[1] : null;
+            return matches && matches.length > 1 ? matches[1] : null;
         }
         const matches = encodingsM3u8.match('SERVER-TIME="([0-9.]+)"');
-        return matches.length > 1 ? matches[1] : null;
+        return matches && matches.length > 1 ? matches[1] : null;
+    }
+    async function fetchTextWithTimeout(realFetch, url, timeoutMs) {
+        // Fetch with a hard timeout (covering both headers and body) so a stalled request can't block playlist delivery
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            const response = await realFetch(url, { signal: controller.signal });
+            const text = response.status === 200 ? await response.text() : null;
+            return { status: response.status, text: text };
+        } finally {
+            clearTimeout(timer);
+        }
     }
     function replaceServerTimeInM3u8(encodingsM3u8, newServerTime) {
         if (V2API) {
@@ -480,7 +497,7 @@ twitch-videoad.js text/javascript
                             // Only request one .ts file per .m3u8 request to avoid making too many requests
                             //console.log('Fetch ad .ts file');
                             streamInfo.RequestedAds.add(lines[i + 1]);
-                            fetch(lines[i + 1]).then((response)=>{response.blob()});
+                            fetch(lines[i + 1]).then((response) => response.blob()).catch(() => {});
                             break;
                         }
                     }
@@ -491,7 +508,8 @@ twitch-videoad.js text/javascript
                 console.log('Ads will leak due to missing resolution info for ' + url);
                 return textStr;
             }
-            const isHevc = currentResolution.Codecs.startsWith('hev') || currentResolution.Codecs.startsWith('hvc');
+            const currentCodecs = String(currentResolution.Codecs ?? '');
+            const isHevc = currentCodecs.startsWith('hev') || currentCodecs.startsWith('hvc');
             if (((isHevc && !SkipPlayerReloadOnHevc) || AlwaysReloadPlayerOnAd) && streamInfo.ModifiedM3U8 && !streamInfo.IsUsingModifiedM3U8) {
                 streamInfo.IsUsingModifiedM3U8 = true;
                 streamInfo.LastPlayerReload = Date.now();
@@ -509,7 +527,10 @@ twitch-videoad.js text/javascript
                 startIndex = PlayerReloadMinimalRequestsPlayerIndex;
                 isDoingMinimalRequests = true;
             }
-            for (let playerTypeIndex = startIndex; !backupM3u8 && playerTypeIndex < BackupPlayerTypes.length; playerTypeIndex++) {
+            // Bound the total time spent looking for a backup stream. Previously this could block the playlist response for a very long time
+            // (several sequential requests with no timeouts) which drained the player's buffer and froze the stream.
+            const backupSearchDeadline = Date.now() + BackupSearchTimeLimit;
+            for (let playerTypeIndex = startIndex; !backupM3u8 && playerTypeIndex < BackupPlayerTypes.length && Date.now() < backupSearchDeadline; playerTypeIndex++) {
                 const playerType = BackupPlayerTypes[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const isFullyCachedPlayerType = playerType != realPlayerType;
@@ -526,9 +547,9 @@ twitch-videoad.js text/javascript
                                 const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
                                 urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
                                 urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
-                                const encodingsM3u8Response = await realFetch(urlInfo.href);
-                                if (encodingsM3u8Response.status === 200) {
-                                    encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = await encodingsM3u8Response.text();
+                                const encodingsM3u8Response = await fetchTextWithTimeout(realFetch, urlInfo.href, BackupRequestTimeout);
+                                if (encodingsM3u8Response.status === 200 && encodingsM3u8Response.text) {
+                                    encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = encodingsM3u8Response.text;
                                 }
                             }
                         } catch (err) {}
@@ -536,9 +557,9 @@ twitch-videoad.js text/javascript
                     if (encodingsM3u8) {
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);
-                            const streamM3u8Response = await realFetch(streamM3u8Url);
+                            const streamM3u8Response = streamM3u8Url ? await fetchTextWithTimeout(realFetch, streamM3u8Url, BackupRequestTimeout) : { status: 0, text: null };
                             if (streamM3u8Response.status == 200) {
-                                const m3u8Text = await streamM3u8Response.text();
+                                const m3u8Text = streamM3u8Response.text;
                                 if (m3u8Text) {
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
@@ -669,9 +690,16 @@ twitch-videoad.js text/javascript
                     headers
                 }
             };
+            // Without a timeout a lost/slow response from the main thread would leave this pending forever (blocking the playlist)
+            const timer = setTimeout(() => {
+                if (pendingFetchRequests.has(requestId)) {
+                    pendingFetchRequests.delete(requestId);
+                    reject(new Error('gql request timed out'));
+                }
+            }, BackupRequestTimeout);
             pendingFetchRequests.set(requestId, {
-                resolve,
-                reject
+                resolve: (value) => { clearTimeout(timer); resolve(value); },
+                reject: (err) => { clearTimeout(timer); reject(err); }
             });
             postMessage({
                 key: 'FetchRequest',
@@ -688,8 +716,15 @@ twitch-videoad.js text/javascript
         bufferDuration: 0,
         numSame: 0,
         lastFixTime: 0,
+        lastFixPosition: null,
+        lastFixWasPausePlay: false,
         isLive: true
     };
+    function isStrippingAdsNow() {
+        // The worker refreshes this every playlist request (~2s). If it stops reporting (worker torn down on channel change / reload)
+        // treat the flag as stale, otherwise the buffering fix would stay disabled forever and a stuck stream would never recover.
+        return isActivelyStrippingAds && lastStrippingUpdateTime > Date.now() - 10000;
+    }
     function monitorPlayerBuffering() {
         if (playerForMonitoringBuffering) {
             try {
@@ -697,7 +732,7 @@ twitch-videoad.js text/javascript
                 const state = playerForMonitoringBuffering.state;
                 if (!player.core) {
                     playerForMonitoringBuffering = null;
-                } else if (state.props?.content?.type === 'live' && !player.isPaused() && !player.getHTMLVideoElement()?.ended && playerBufferState.lastFixTime <= Date.now() - PlayerBufferingMinRepeatDelay && !isActivelyStrippingAds) {
+                } else if (state.props?.content?.type === 'live' && !player.isPaused() && !player.getHTMLVideoElement()?.ended && playerBufferState.lastFixTime <= Date.now() - PlayerBufferingMinRepeatDelay && !isStrippingAdsNow()) {
                     const m3u8Url = player.core?.state?.path;
                     if (m3u8Url) {
                       const fileName = new URL(m3u8Url).pathname.split('/').pop();
@@ -729,11 +764,18 @@ twitch-videoad.js text/javascript
                         ) {
                             playerBufferState.numSame++;
                             if (playerBufferState.numSame == PlayerBufferingSameStateCount) {
-                                console.log('Attempt to fix buffering position:' + playerBufferState.position + ' bufferedPosition:' + playerBufferState.bufferedPosition + ' bufferDuration:' + playerBufferState.bufferDuration);
-                                const isPausePlay = !PlayerBufferingDoPlayerReload;
-                                const isReload = PlayerBufferingDoPlayerReload;
+                                // If the previous pause/play didn't get the stream moving again, escalate to a full player reload
+                                const pausePlayDidNotHelp = playerBufferState.lastFixWasPausePlay &&
+                                    playerBufferState.lastFixTime > Date.now() - PlayerBufferingEscalateWindow &&
+                                    playerBufferState.lastFixPosition !== null &&
+                                    Math.abs(position - playerBufferState.lastFixPosition) < 1;
+                                const isReload = PlayerBufferingDoPlayerReload || pausePlayDidNotHelp;
+                                const isPausePlay = !isReload;
+                                console.log('Attempt to fix buffering (' + (isReload ? 'reload' : 'pause/play') + ') position:' + playerBufferState.position + ' bufferedPosition:' + playerBufferState.bufferedPosition + ' bufferDuration:' + playerBufferState.bufferDuration);
                                 doTwitchPlayerTask(isPausePlay, isReload);
                                 playerBufferState.lastFixTime = Date.now();
+                                playerBufferState.lastFixPosition = position;
+                                playerBufferState.lastFixWasPausePlay = isPausePlay;
                                 playerBufferState.numSame = 0;
                             }
                         } else {
@@ -783,7 +825,8 @@ twitch-videoad.js text/javascript
                 playerRootDiv.appendChild(adBlockDiv);
             }
             if (adBlockDiv != null) {
-                isActivelyStrippingAds = data.isStrippingAdSegments;
+                isActivelyStrippingAds = !!data.isStrippingAdSegments;
+                lastStrippingUpdateTime = Date.now();
                 adBlockDiv.P.textContent = 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '');// + (data.numStrippedAdSegments > 0 ? ` (${data.numStrippedAdSegments})` : '');
                 adBlockDiv.style.display = data.hasAds && playerBufferState.isLive ? 'block' : 'none';
             }
