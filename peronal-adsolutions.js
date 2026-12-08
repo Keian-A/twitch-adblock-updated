@@ -46,7 +46,8 @@ twitch-videoad.js text/javascript
         scope.PlayerBufferingEscalateWindow = 30000;// If a pause/play didn't get the player moving again within this window (in milliseconds), the next attempt does a full player reload instead
         scope.BackupRequestTimeout = 5000;// How long (in milliseconds) a playlist request waits on a single backup stream request before moving on (slow requests keep running in the background and are used on the next poll)
         scope.BackupRequestHardTimeout = 20000;// Hard limit (in milliseconds) after which a backup stream request is abandoned entirely (only a safety net against requests that never finish)
-        scope.BackupSearchTimeLimit = 10000;// Max total time (in milliseconds) spent searching backup player types for an ad-free stream before falling back to ad stripping
+        scope.BackupSearchTimeLimit = 10000;// Max total time (in milliseconds) a playlist request waits on backup requests; after this every player type is still checked but slow requests aren't waited on
+        scope.BackupPlayerTypeAdsSkipTime = 15000;// When a backup player type is also serving ads, skip re-checking it for this long (in milliseconds) so the remaining player types get checked quickly
         scope.V2API = false;
         scope.IsAdStrippingEnabled = true;
         scope.AdSegmentCache = new Map();
@@ -529,13 +530,80 @@ twitch-videoad.js text/javascript
                 startIndex = PlayerReloadMinimalRequestsPlayerIndex;
                 isDoingMinimalRequests = true;
             }
-            // Bound the total time spent looking for a backup stream. Previously this could block the playlist response for a very long time
+            // Bound the time spent *waiting* on backup requests. Previously this could block the playlist response for a very long time
             // (several sequential requests with no timeouts) which drained the player's buffer and froze the stream.
+            // Once past the deadline we still check every player type (requests just don't get waited on, they continue in the
+            // background for the next poll) so the later types (e.g. autoplay, often the only ad-free one) are never starved.
             const backupSearchDeadline = Date.now() + BackupSearchTimeLimit;
-            for (let playerTypeIndex = startIndex; !backupM3u8 && playerTypeIndex < BackupPlayerTypes.length && Date.now() < backupSearchDeadline; playerTypeIndex++) {
+            if (!streamInfo.BackupPlayerTypeAdsUntil) {
+                streamInfo.BackupPlayerTypeAdsUntil = [];
+            }
+            const playerTypeOrder = [];
+            for (let idx = startIndex; idx < BackupPlayerTypes.length; idx++) {
+                playerTypeOrder.push(idx);
+            }
+            // Try whichever player type worked last first (its encodings are cached so this is a single fast request)
+            const activeBackupIndex = BackupPlayerTypes.indexOf(streamInfo.ActiveBackupPlayerType);
+            if (activeBackupIndex > startIndex) {
+                playerTypeOrder.splice(playerTypeOrder.indexOf(activeBackupIndex), 1);
+                playerTypeOrder.unshift(activeBackupIndex);
+            }
+            if (!streamInfo.BackupEncodingsPending) {
+                streamInfo.BackupEncodingsPending = [];
+            }
+            // Fetches the backup encodings (access token + usher) for a player type, sharing any request already in flight.
+            // If this is slow we stop waiting on it (so the playlist isn't blocked), but the request keeps running in the background
+            // and fills the cache for the next playlist poll (~2s later). Abandoning slow requests outright caused every poll to fall
+            // back to ad stripping (black screen / frozen frame).
+            const getBackupEncodings = (playerType) => {
+                let pending = streamInfo.BackupEncodingsPending[playerType];
+                if (!pending) {
+                    const realPlayerType = playerType.replace('-CACHED', '');
+                    pending = streamInfo.BackupEncodingsPending[playerType] = (async () => {
+                        try {
+                            const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType);
+                            if (accessTokenResponse.status === 200) {
+                                const accessToken = await accessTokenResponse.json();
+                                const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
+                                urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
+                                urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
+                                const encodingsM3u8Response = await fetchTextWithTimeout(realFetch, urlInfo.href, BackupRequestHardTimeout);
+                                if (encodingsM3u8Response.status === 200 && encodingsM3u8Response.text) {
+                                    return encodingsM3u8Response.text;
+                                }
+                            }
+                        } catch (err) {}
+                        return null;
+                    })().then((result) => {
+                        if (result) {
+                            streamInfo.BackupEncodingsM3U8Cache[playerType] = result;
+                        }
+                        streamInfo.BackupEncodingsPending[playerType] = null;
+                        return result;
+                    });
+                }
+                return pending;
+            };
+            if (!streamInfo.ActiveBackupPlayerType && !isDoingMinimalRequests) {
+                // Start of an ad break: request every player type's encodings in parallel so the waits overlap
+                // (checking them one after another meant the first poll could take 10s+ and freeze the stream)
+                for (const idx of playerTypeOrder) {
+                    const playerType = BackupPlayerTypes[idx];
+                    if (!streamInfo.BackupEncodingsM3U8Cache[playerType] && !(streamInfo.BackupPlayerTypeAdsUntil[playerType] > Date.now())) {
+                        getBackupEncodings(playerType);
+                    }
+                }
+            }
+            for (let orderIndex = 0; !backupM3u8 && orderIndex < playerTypeOrder.length; orderIndex++) {
+                const playerTypeIndex = playerTypeOrder[orderIndex];
+                const isLastPlayerType = orderIndex >= playerTypeOrder.length - 1;
                 const playerType = BackupPlayerTypes[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const isFullyCachedPlayerType = playerType != realPlayerType;
+                if (!isLastPlayerType && !isDoingMinimalRequests && streamInfo.BackupPlayerTypeAdsUntil[playerType] > Date.now()) {
+                    // This player type was just serving ads too, don't spend this poll's time budget re-checking it
+                    continue;
+                }
                 for (let i = 0; i < 2; i++) {
                     // This caches the m3u8 if it doesn't have ads. If the already existing cache has ads it fetches a new version (second loop)
                     let isFreshM3u8 = false;
@@ -545,34 +613,7 @@ twitch-videoad.js text/javascript
                         // Fetch the backup encodings (access token + usher). If this is slow we stop waiting on it (so the playlist isn't blocked),
                         // but the request keeps running in the background and fills the cache for the next playlist poll (~2s later).
                         // Abandoning slow requests outright caused every poll to fall back to ad stripping (black screen / buffering).
-                        if (!streamInfo.BackupEncodingsPending) {
-                            streamInfo.BackupEncodingsPending = [];
-                        }
-                        let pendingEncodings = streamInfo.BackupEncodingsPending[playerType];
-                        if (!pendingEncodings) {
-                            pendingEncodings = streamInfo.BackupEncodingsPending[playerType] = (async () => {
-                                try {
-                                    const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType);
-                                    if (accessTokenResponse.status === 200) {
-                                        const accessToken = await accessTokenResponse.json();
-                                        const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
-                                        urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
-                                        urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
-                                        const encodingsM3u8Response = await fetchTextWithTimeout(realFetch, urlInfo.href, BackupRequestHardTimeout);
-                                        if (encodingsM3u8Response.status === 200 && encodingsM3u8Response.text) {
-                                            return encodingsM3u8Response.text;
-                                        }
-                                    }
-                                } catch (err) {}
-                                return null;
-                            })().then((result) => {
-                                if (result) {
-                                    streamInfo.BackupEncodingsM3U8Cache[playerType] = result;
-                                }
-                                streamInfo.BackupEncodingsPending[playerType] = null;
-                                return result;
-                            });
-                        }
+                        const pendingEncodings = getBackupEncodings(playerType);
                         const waitTime = Math.max(0, Math.min(BackupRequestTimeout, backupSearchDeadline - Date.now()));
                         encodingsM3u8 = await Promise.race([
                             pendingEncodings,
@@ -589,10 +630,15 @@ twitch-videoad.js text/javascript
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
                                     }
-                                    if ((!m3u8Text.includes(AdSignifier) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= BackupPlayerTypes.length - 1)) {
+                                    const hasAds = m3u8Text.includes(AdSignifier);
+                                    if ((!hasAds && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && isLastPlayerType)) {
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
                                         break;
+                                    }
+                                    if (hasAds && (i > 0 || isFreshM3u8)) {
+                                        // Fresh encodings still have ads, skip this player type for a while so other types get checked first
+                                        streamInfo.BackupPlayerTypeAdsUntil[playerType] = Date.now() + BackupPlayerTypeAdsSkipTime;
                                     }
                                     if (isFullyCachedPlayerType) {
                                         break;
@@ -634,6 +680,7 @@ twitch-videoad.js text/javascript
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.NumStrippedAdSegments = 0;
             streamInfo.ActiveBackupPlayerType = null;
+            streamInfo.BackupPlayerTypeAdsUntil = [];
             if (streamInfo.IsUsingModifiedM3U8 || ReloadPlayerAfterAd) {
                 streamInfo.IsUsingModifiedM3U8 = false;
                 streamInfo.LastPlayerReload = Date.now();
