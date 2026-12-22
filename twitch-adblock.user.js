@@ -1,6 +1,6 @@
 ﻿// ==UserScript==
 // @name         Twitch AdBlock (vaft)
-// @version      24.3
+// @version      24.4
 // @description  Blocks Twitch ads by intercepting the video worker and substituting an ad-free stream
 // @author       pixeltris (updated by Keian-A)
 // @match        https://www.twitch.tv/*
@@ -22,19 +22,15 @@
     function declareOptions(scope) {
         scope.AdSignifier = 'stitched';
         scope.ClientID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
-        scope.BackupPlayerTypes = [
-            'embed',//Source
+        scope.BackupPlayerTypes = [// In order of preference ('embed' isn't used as it nearly always starts with an ad)
+            'site',//Source
             'popout',//Source
             'autoplay',//360p
-            //'picture-by-picture-CACHED'//360p (-CACHED is an internal suffix and is removed)
         ];
-        scope.FallbackPlayerType = 'embed';
         scope.ForceAccessTokenPlayerType = 'popout';
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers)
         scope.AlwaysReloadPlayerOnAd = false;// Always pause/play when entering/leaving ads
         scope.ReloadPlayerAfterAd = true;// After the ad finishes do a player reload instead of pause/play
-        scope.PlayerReloadMinimalRequestsTime = 1500;
-        scope.PlayerReloadMinimalRequestsPlayerIndex = 2;//autoplay
         scope.HasTriggeredPlayerReload = false;
         scope.StreamInfos = [];
         scope.StreamInfosByUrl = [];
@@ -54,10 +50,19 @@
         scope.PlayerBufferingPrerollCheckOffset = 5;// How far the stream need to move before doing the buffering mitigation (depends on PlayerBufferingPrerollCheckEnabled being true)
         scope.PlayerBufferingEscalateToReload = true;// If true, a stall that pause/play didn't fix (video genuinely not advancing) gets a full player reload on the next attempt. Set to false to only ever use pause/play
         scope.PlayerBufferingEscalateWindow = 30000;// If a pause/play didn't get the player moving again within this window (in milliseconds), the next attempt does a full player reload instead
-        scope.BackupRequestTimeout = 5000;// How long (in milliseconds) a playlist request waits on a single backup stream request before moving on (slow requests keep running in the background and are used on the next poll)
-        scope.BackupRequestHardTimeout = 20000;// Hard limit (in milliseconds) after which a backup stream request is abandoned entirely (only a safety net against requests that never finish)
-        scope.BackupSearchTimeLimit = 10000;// Max total time (in milliseconds) a playlist request waits on backup requests; after this every player type is still checked but slow requests aren't waited on
-        scope.BackupPlayerTypeAdsSkipTime = 15000;// When a backup player type is also serving ads, skip re-checking it for this long (in milliseconds) so the remaining player types get checked quickly
+        scope.BackupTokensSignedOut = true;// Request backup streams as a signed out viewer. With your login they're given the same ad break as the main stream (only the backups are affected, the main stream stays signed in)
+        scope.SignedOutDeviceID = null;
+        scope.BackupRequestTimeout = 4000;// How long (in milliseconds) a playlist request is held up waiting for a backup stream (anything slower carries on in the background and is used on the next request)
+        scope.BackupRequestHardTimeout = 20000;// Hard limit (in milliseconds) after which a backup stream request is abandoned entirely
+        scope.BackupSessionHoldTime = 30000;// How long (in milliseconds) to keep a backup stream which has ads, to let its ad finish, before trying a new one
+        scope.BackupSessionRetryDelay = 5000;// How long (in milliseconds) to wait before retrying a backup stream which failed to load
+        scope.BackupMaxSequenceGap = 10;// Backup streams which are this many segments out of step with the main stream aren't used (the player would freeze)
+        scope.BackupMaxTimeBehind = 20000;// Backup streams which are this far behind the main stream (in milliseconds) aren't used
+        scope.UseRecordingDuringAds = true;// If every live source has ads then play the recording (VOD) of the stream until they're over. It's a few seconds behind live
+        scope.RecordingStartSegments = 1;// How many segments (~10 seconds each) of the recording to start with. More means less chance of buffering but repeating more of the stream
+        scope.RecordingRefreshDelay = 3000;// Minimum delay (in milliseconds) between each check for new segments
+        scope.RecordingMaxTimeBehind = 45000;// Don't use the recording if it's further behind than this (in milliseconds)
+        scope.MinLiveSegmentsAfterAd = 2;// How many live segments must follow an ad for it to be seen as finished
         scope.V2API = false;
         scope.IsAdStrippingEnabled = true;
         scope.AdSegmentCache = new Map();
@@ -140,6 +145,14 @@
                     const pendingFetchRequests = new Map();
                     ${stripAdSegments.toString()}
                     ${fetchTextWithTimeout.toString()}
+                    ${getPlaylistInfo.toString()}
+                    ${canSwitchToBackup.toString()}
+                    ${getBackupSession.toString()}
+                    ${checkBackupStream.toString()}
+                    ${findBackupStream.toString()}
+                    ${getRecording.toString()}
+                    ${getRecordingStream.toString()}
+                    ${getRecordingSegments.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${processM3U8.toString()}
                     ${hookWorkerFetch.toString()}
@@ -319,7 +332,14 @@
                                 RequestedAds: new Set(),
                                 Urls: [],// xxx.m3u8 -> { Resolution: "284x160", FrameRate: 30.0 }
                                 ResolutionList: [],
-                                BackupEncodingsM3U8Cache: [],
+                                BackupSessions: Object.create(null),// player type -> { OpenedAt, EncodingsM3U8, Ready }
+                                BackupStatus: Object.create(null),// player type -> why it is / isn't being used (for logging)
+                                SignedInBackupPlayerTypes: new Set(),// Player types which were refused without a login
+                                HoldingMainReason: null,
+                                HasReloadedForBackup: false,
+                                Recording: null,
+                                ServedEndSequence: null,// The last segment number given to the player (including ads and prefetched segments)
+                                PlayerEndSequence: null,// The last segment number given to the player which it could show (null when it has just loaded)
                                 ActiveBackupPlayerType: null,
                                 IsMidroll: false,
                                 IsStrippingAdSegments: false,
@@ -373,6 +393,9 @@
                             }
                         }
                         streamInfo.LastPlayerReload = Date.now();
+                        streamInfo.PlayerEndSequence = null;
+                        streamInfo.ServedEndSequence = null;
+                        streamInfo.Recording = null;
                         return new Response(replaceServerTimeInM3u8(streamInfo.IsUsingModifiedM3U8 ? streamInfo.ModifiedM3U8 : streamInfo.EncodingsM3U8, serverTime));
                     } catch (err) {
                         console.error('Failed to process encodings m3u8, using original: ' + err);
@@ -441,7 +464,9 @@
         } else {
             streamInfo.NumStrippedAdSegments = 0;
         }
-        streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
+        // Only report this while there's nothing to watch. Twitch leaves finished ads in the playlist for ~30 seconds and the buffering fix (which is
+        // off while stripping) is needed as soon as the live segments return
+        streamInfo.IsStrippingAdSegments = hasStrippedAdSegments && (!!stripAllSegments || AllSegmentsAreAdSegments || getPlaylistInfo(textStr).HasAds);
         AdSegmentCache.forEach((value, key, map) => {
             if (value < Date.now() - 120000) {
                 map.delete(key);
@@ -479,6 +504,293 @@
             }
         }
         return closestResolutionUrl;
+    }
+    function getPlaylistInfo(m3u8Text) {
+        const lines = m3u8Text.replaceAll('\r', '').split('\n');
+        let numSegments = 0;
+        let numLiveAtEnd = 0;// Live segments after the last ad segment
+        let endTime = null;
+        for (let i = 0; i < lines.length; i++) {
+            if (lines[i].startsWith('#EXTINF')) {
+                numSegments++;
+                numLiveAtEnd = lines[i].includes(',live') ? numLiveAtEnd + 1 : 0;
+            } else if (lines[i].startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                endTime = Date.parse(lines[i].substring(lines[i].indexOf(':') + 1)) || endTime;
+            }
+        }
+        const sequence = Number(m3u8Text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/)?.[1] ?? NaN);
+        return {
+            // Twitch keeps a finished ad (and its tags) in the playlist for ~30 seconds. It's over once there are live segments after it
+            HasAds: m3u8Text.includes(AdSignifier) && numLiveAtEnd < MinLiveSegmentsAfterAd,
+            IsAdUpcoming: m3u8Text.includes(AdSignifier) && numLiveAtEnd === numSegments,// Ads are announced a few seconds before they start
+            NumPrefetch: lines.filter((line) => line.startsWith('#EXT-X-TWITCH-PREFETCH:')).length,
+            EndSequence: sequence + numSegments,
+            EndTime: endTime
+        };
+    }
+    function canSwitchToBackup(streamInfo, mainInfo, backupInfo) {
+        // The player tracks segments by number. A session which was opened on an ad is numbered from 0, and serving that (or anything else which
+        // doesn't line up with what the player already has) leaves it waiting on a frozen frame for segment numbers which never come
+        const playerSequence = streamInfo.PlayerEndSequence;
+        if (playerSequence === null) {
+            return true;// The player has only just (re)loaded, so there's nothing to line up with
+        }
+        if (backupInfo.EndSequence < Math.min(playerSequence, mainInfo.EndSequence) - BackupMaxSequenceGap ||
+            backupInfo.EndSequence > Math.max(playerSequence, mainInfo.EndSequence) + BackupMaxSequenceGap) {
+            return false;
+        }
+        return mainInfo.EndTime === null || backupInfo.EndTime === null || mainInfo.EndTime - backupInfo.EndTime <= BackupMaxTimeBehind;
+    }
+    function getBackupSession(streamInfo, playerType, realFetch) {
+        // Ads are stitched in per playback session, so sessions are kept (rather than requesting a new one whenever there's an ad). A new session
+        // can start with its own ad, so replacing them on every playlist request means never getting to the end of an ad
+        const existingSession = streamInfo.BackupSessions[playerType];
+        if (existingSession) {
+            return existingSession;
+        }
+        const session = streamInfo.BackupSessions[playerType] = { OpenedAt: Date.now(), EncodingsM3U8: null, Ready: null };
+        session.Ready = (async () => {
+            const signedOut = BackupTokensSignedOut && !streamInfo.SignedInBackupPlayerTypes.has(playerType);
+            try {
+                const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, playerType, signedOut);
+                const accessToken = accessTokenResponse.status === 200 ? (await accessTokenResponse.json())?.data?.streamPlaybackAccessToken : null;
+                let isRefused = accessTokenResponse.status === 200 && !accessToken;
+                if (accessToken) {
+                    const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
+                    urlInfo.searchParams.set('sig', accessToken.signature);
+                    urlInfo.searchParams.set('token', accessToken.value);
+                    if (urlInfo.searchParams.has('play_session_id')) {
+                        // Reusing the id of the page would tie the backup to the ad break of the main stream
+                        urlInfo.searchParams.set('play_session_id', Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join(''));
+                    }
+                    const encodingsM3u8Response = await fetchTextWithTimeout(realFetch, urlInfo.href, BackupRequestHardTimeout);
+                    session.EncodingsM3U8 = encodingsM3u8Response.text;
+                    isRefused = encodingsM3u8Response.status === 401 || encodingsM3u8Response.status === 403;
+                }
+                if (isRefused && signedOut) {
+                    // Some streams need a login (i.e. age restricted / subscriber only)
+                    streamInfo.SignedInBackupPlayerTypes.add(playerType);
+                }
+            } catch (err) {}
+            return session;
+        })();
+        return session;
+    }
+    async function checkBackupStream(streamInfo, playerType, currentResolution, mainInfo, realFetch) {
+        const session = getBackupSession(streamInfo, playerType, realFetch);
+        await session.Ready;
+        const closeSession = (minAge) => {
+            if (streamInfo.BackupSessions[playerType] === session && Date.now() - session.OpenedAt >= minAge) {
+                streamInfo.BackupSessions[playerType] = null;
+            }
+        };
+        const streamM3u8Url = session.EncodingsM3U8 ? getStreamUrlForResolution(session.EncodingsM3U8, currentResolution) : null;
+        if (!streamM3u8Url) {
+            streamInfo.BackupStatus[playerType] = 'unavailable';
+            closeSession(BackupSessionRetryDelay);
+            return null;
+        }
+        try {
+            const response = await fetchTextWithTimeout(realFetch, streamM3u8Url, BackupRequestTimeout);
+            if (response.status !== 200 || !response.text) {
+                streamInfo.BackupStatus[playerType] = 'http ' + response.status;
+                closeSession(BackupSessionRetryDelay);
+                return null;
+            }
+            const info = getPlaylistInfo(response.text);
+            const isSimulatedAd = SimulatedAdsDepth > 0 && BackupPlayerTypes.indexOf(playerType) < SimulatedAdsDepth - 1;
+            if (info.HasAds || isSimulatedAd) {
+                streamInfo.BackupStatus[playerType] = 'has ads';
+            } else if (streamInfo.ActiveBackupPlayerType !== playerType && !canSwitchToBackup(streamInfo, mainInfo, info)) {
+                streamInfo.BackupStatus[playerType] = 'out of sync';
+            } else {
+                streamInfo.BackupStatus[playerType] = 'ok';
+                return { PlayerType: playerType, Text: response.text };
+            }
+            closeSession(BackupSessionHoldTime);
+        } catch (err) {
+            streamInfo.BackupStatus[playerType] = 'timed out';
+        }
+        return null;
+    }
+    function getRecording(streamInfo, realFetch) {
+        // Finds the recording (VOD) which Twitch makes while the channel is live
+        if (streamInfo.Recording) {
+            return streamInfo.Recording;
+        }
+        const recording = streamInfo.Recording = { EncodingsM3U8: null, Status: 'loading', Ready: null, Url: null, BaseTime: null, Segments: [], FetchedAt: 0, StartSequence: null, StartIndex: null };
+        recording.Ready = (async () => {
+            try {
+                const infoResponse = await gqlRequest({
+                    query: 'query($login: String!) { user(login: $login) { stream { archiveVideo { id } } } }',
+                    variables: { login: streamInfo.ChannelName }
+                }, true);
+                const videoID = (await infoResponse.json())?.data?.user?.stream?.archiveVideo?.id;
+                if (!videoID) {
+                    recording.Status = 'none';
+                    return;
+                }
+                const accessTokenResponse = await getAccessToken('', 'site', true, videoID);
+                const accessToken = (await accessTokenResponse.json())?.data?.videoPlaybackAccessToken;
+                if (!accessToken) {
+                    recording.Status = 'refused';
+                    return;
+                }
+                const urlInfo = new URL('https://usher.ttvnw.net/vod/' + videoID + '.m3u8');
+                urlInfo.searchParams.set('allow_source', 'true');
+                urlInfo.searchParams.set('player_backend', 'mediaplayer');
+                urlInfo.searchParams.set('playlist_include_framerate', 'true');
+                urlInfo.searchParams.set('supported_codecs', 'h264');
+                urlInfo.searchParams.set('sig', accessToken.signature);
+                urlInfo.searchParams.set('token', accessToken.value);
+                const response = await fetchTextWithTimeout(realFetch, urlInfo.href, BackupRequestHardTimeout);
+                recording.EncodingsM3U8 = response.text;
+                recording.Status = response.text ? 'ok' : 'refused';// i.e. subscriber only
+            } catch (err) {
+                recording.Status = 'failed';
+            }
+        })();
+        return recording;
+    }
+    async function getRecordingStream(streamInfo, currentResolution, mainInfo, realFetch) {
+        // Every live source can have the same ad at the same time (the streamer runs them for everyone), but the recording never has any and it's only a few
+        // seconds behind. This makes a live playlist out of it which carries on from the last segment that was given to the player
+        const recording = getRecording(streamInfo, realFetch);
+        await recording.Ready;
+        if (!recording.EncodingsM3U8) {
+            return null;
+        }
+        const recordingUrl = getStreamUrlForResolution(recording.EncodingsM3U8, currentResolution);
+        if (recordingUrl !== recording.Url || Date.now() - recording.FetchedAt >= RecordingRefreshDelay) {
+            // The segments are the same for every quality, so it's fine to change between them
+            recording.Url = recordingUrl;
+            try {
+                const response = await fetchTextWithTimeout(realFetch, recording.Url, BackupRequestTimeout);
+                if (response.text) {
+                    recording.FetchedAt = Date.now();
+                    recording.Segments = getRecordingSegments(response.text, recording);
+                }
+            } catch (err) {}
+        }
+        const lastSegment = recording.Segments[recording.Segments.length - 1];
+        if (!lastSegment || Date.now() - (lastSegment.StartTime + lastSegment.Duration * 1000) > RecordingMaxTimeBehind) {
+            recording.Status = lastSegment ? 'too far behind' : 'empty';
+            return null;
+        }
+        recording.Status = 'ok';
+        if (recording.StartIndex === null || streamInfo.ActiveBackupPlayerType !== 'recording') {
+            // Keep moving the start forwards until it's actually being played
+            // A player which has only just loaded wants a few segments to start from, otherwise repeat as little as possible
+            const numSegments = streamInfo.ServedEndSequence === null ? 3 : RecordingStartSegments;
+            recording.StartIndex = recording.Segments[Math.max(0, recording.Segments.length - numSegments)].Index;
+            recording.StartSequence = streamInfo.ServedEndSequence ?? mainInfo.EndSequence;
+        }
+        const segments = recording.Segments.filter((segment) => segment.Index >= recording.StartIndex);
+        const lines = [
+            '#EXTM3U',
+            '#EXT-X-VERSION:6',
+            '#EXT-X-TARGETDURATION:' + Math.ceil(Math.max(...segments.map((segment) => segment.Duration))),
+            '#EXT-X-MEDIA-SEQUENCE:' + recording.StartSequence,
+            '#EXT-X-DISCONTINUITY'
+        ];
+        let map = null;
+        for (let i = 0; i < segments.length; i++) {
+            if (i > 0 && segments[i].IsDiscontinuity) {
+                lines.push('#EXT-X-DISCONTINUITY');
+            }
+            if (segments[i].Map !== map) {
+                map = segments[i].Map;
+                lines.push('#EXT-X-MAP:URI="' + map + '"');
+            }
+            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(segments[i].StartTime).toISOString());
+            lines.push('#EXTINF:' + segments[i].Duration.toFixed(3) + ',live');
+            lines.push(segments[i].Url);
+        }
+        return { PlayerType: 'recording', Text: lines.join('\n') + '\n' };
+    }
+    function getRecordingSegments(m3u8Text, recording) {
+        const segments = [];
+        const lines = m3u8Text.replaceAll('\r', '').split('\n');
+        let map = null;
+        let time = null;
+        let duration = 0;
+        let totalDuration = 0;
+        let isDiscontinuity = false;
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            if (line.startsWith('#EXT-X-MAP:')) {
+                map = new URL(line.match(/URI="([^"]+)"/)[1], recording.Url).href;
+            } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                time = Date.parse(line.substring(line.indexOf(':') + 1));
+            } else if (line.startsWith('#EXT-X-DISCONTINUITY')) {
+                isDiscontinuity = true;
+            } else if (line.startsWith('#EXTINF:')) {
+                duration = parseFloat(line.substring(8));
+            } else if (line && !line.startsWith('#')) {
+                segments.push({ Index: segments.length, Url: line, Map: map, IsDiscontinuity: isDiscontinuity, StartTime: time, Offset: totalDuration, Duration: duration });
+                totalDuration += duration;
+                time = time === null ? null : time + duration * 1000;
+                isDiscontinuity = false;
+            }
+        }
+        if (segments.length > 0 && time === null) {
+            // Not all recordings have the time of each segment, but there's always the time that the playlist was written
+            const writtenAt = Date.parse(m3u8Text.match(/#ID3-EQUIV-TDTG:(\S+)/)?.[1] + 'Z') || Date.now();
+            recording.BaseTime = recording.BaseTime ?? writtenAt - totalDuration * 1000;// Only set once so that the times don't shift about between requests
+        }
+        return segments.slice(-60).map((segment) => ({
+            ...segment,
+            Url: new URL(segment.Url, recording.Url).href,
+            StartTime: segment.StartTime ?? recording.BaseTime + segment.Offset * 1000
+        }));
+    }
+    async function findBackupStream(streamInfo, currentResolution, mainInfo, realFetch) {
+        const activePlayerType = streamInfo.ActiveBackupPlayerType;
+        if (!mainInfo.HasAds && !activePlayerType && SimulatedAdsDepth == 0) {
+            if (mainInfo.IsAdUpcoming && UseRecordingDuringAds) {
+                getRecording(streamInfo, realFetch);// Get this ready before the ad starts
+            }
+            return null;// The ad on the main stream is already over, there's nothing left to cover up
+        }
+        // Limits how long the playlist request is held up. Anything slower carries on in the background and is ready for the next request (~2 seconds later)
+        const deadline = new Promise((resolve) => setTimeout(() => resolve(null), BackupRequestTimeout));
+        const check = (playerType) => checkBackupStream(streamInfo, playerType, currentResolution, mainInfo, realFetch);
+        const checkRecording = () => UseRecordingDuringAds && SimulatedAdsDepth <= BackupPlayerTypes.length + 1 ? getRecordingStream(streamInfo, currentResolution, mainInfo, realFetch) : null;
+        const recordingCheck = checkRecording();// Get this ready in the meantime
+        if (activePlayerType === 'recording') {
+            const recording = await Promise.race([recordingCheck, deadline]);
+            if (recording) {
+                return recording;
+            }
+        } else if (activePlayerType) {
+            // Stay on the backup which is already playing for as long as it's fine
+            const backup = await Promise.race([check(activePlayerType), deadline]);
+            if (backup) {
+                return backup;
+            }
+        }
+        // Check the rest all at once, but take them in order of preference
+        const checks = BackupPlayerTypes.filter((playerType) => playerType !== activePlayerType).map(check);
+        for (let i = 0; i < checks.length; i++) {
+            const backup = await Promise.race([checks[i], deadline]);
+            if (backup) {
+                return backup;
+            }
+        }
+        const recording = await Promise.race([recordingCheck, deadline]);
+        if (recording) {
+            return recording;
+        }
+        if (mainInfo.HasAds && !streamInfo.HasReloadedForBackup && BackupPlayerTypes.some((playerType) => streamInfo.BackupStatus[playerType] === 'out of sync')) {
+            // There's an ad-free backup but its numbering doesn't fit what the player has. Reload the player (once per ad break) so that it can be used,
+            // otherwise the stream would be frozen until the ads are over
+            streamInfo.HasReloadedForBackup = true;
+            console.log('Reloading the player to switch to an ad-free backup');
+            postMessage({
+                key: 'ReloadPlayer'
+            });
+        }
+        return null;
     }
     async function processM3U8(url, textStr, realFetch) {
         const streamInfo = StreamInfosByUrl[url];
@@ -530,153 +842,22 @@
                     key: 'ReloadPlayer'
                 });
             }
-            let backupPlayerType = null;
-            let backupM3u8 = null;
-            let fallbackM3u8 = null;
-            let startIndex = 0;
-            let isDoingMinimalRequests = false;
-            if (streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime) {
-                // When doing player reload there are a lot of requests which causes the backup stream to load in slow. Briefly prefer using a single version to prevent long delays
-                startIndex = PlayerReloadMinimalRequestsPlayerIndex;
-                isDoingMinimalRequests = true;
-            }
-            // Bound the time spent *waiting* on backup requests. Previously this could block the playlist response for a very long time
-            // (several sequential requests with no timeouts) which drained the player's buffer and froze the stream.
-            // Once past the deadline we still check every player type (requests just don't get waited on, they continue in the
-            // background for the next poll) so the later types (e.g. autoplay, often the only ad-free one) are never starved.
-            const backupSearchDeadline = Date.now() + BackupSearchTimeLimit;
-            if (!streamInfo.BackupPlayerTypeAdsUntil) {
-                streamInfo.BackupPlayerTypeAdsUntil = [];
-            }
-            const playerTypeOrder = [];
-            for (let idx = startIndex; idx < BackupPlayerTypes.length; idx++) {
-                playerTypeOrder.push(idx);
-            }
-            // Try whichever player type worked last first (its encodings are cached so this is a single fast request)
-            const activeBackupIndex = BackupPlayerTypes.indexOf(streamInfo.ActiveBackupPlayerType);
-            if (activeBackupIndex > startIndex) {
-                playerTypeOrder.splice(playerTypeOrder.indexOf(activeBackupIndex), 1);
-                playerTypeOrder.unshift(activeBackupIndex);
-            }
-            if (!streamInfo.BackupEncodingsPending) {
-                streamInfo.BackupEncodingsPending = [];
-            }
-            // Fetches the backup encodings (access token + usher) for a player type, sharing any request already in flight.
-            // If this is slow we stop waiting on it (so the playlist isn't blocked), but the request keeps running in the background
-            // and fills the cache for the next playlist poll (~2s later). Abandoning slow requests outright caused every poll to fall
-            // back to ad stripping (black screen / frozen frame).
-            const getBackupEncodings = (playerType) => {
-                let pending = streamInfo.BackupEncodingsPending[playerType];
-                if (!pending) {
-                    const realPlayerType = playerType.replace('-CACHED', '');
-                    pending = streamInfo.BackupEncodingsPending[playerType] = (async () => {
-                        try {
-                            const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType);
-                            if (accessTokenResponse.status === 200) {
-                                const accessToken = await accessTokenResponse.json();
-                                const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
-                                urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
-                                urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
-                                const encodingsM3u8Response = await fetchTextWithTimeout(realFetch, urlInfo.href, BackupRequestHardTimeout);
-                                if (encodingsM3u8Response.status === 200 && encodingsM3u8Response.text) {
-                                    return encodingsM3u8Response.text;
-                                }
-                            }
-                        } catch (err) {}
-                        return null;
-                    })().then((result) => {
-                        if (result) {
-                            streamInfo.BackupEncodingsM3U8Cache[playerType] = result;
-                        }
-                        streamInfo.BackupEncodingsPending[playerType] = null;
-                        return result;
-                    });
+            const mainInfo = getPlaylistInfo(textStr);
+            const backup = await findBackupStream(streamInfo, currentResolution, mainInfo, realFetch);
+            if (backup) {
+                textStr = backup.Text;
+                if (streamInfo.ActiveBackupPlayerType != backup.PlayerType) {
+                    streamInfo.ActiveBackupPlayerType = backup.PlayerType;
+                    console.log(`Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backup.PlayerType})`);
                 }
-                return pending;
-            };
-            if (!streamInfo.ActiveBackupPlayerType && !isDoingMinimalRequests) {
-                // Start of an ad break: request every player type's encodings in parallel so the waits overlap
-                // (checking them one after another meant the first poll could take 10s+ and freeze the stream)
-                for (const idx of playerTypeOrder) {
-                    const playerType = BackupPlayerTypes[idx];
-                    if (!streamInfo.BackupEncodingsM3U8Cache[playerType] && !(streamInfo.BackupPlayerTypeAdsUntil[playerType] > Date.now())) {
-                        getBackupEncodings(playerType);
-                    }
-                }
-            }
-            for (let orderIndex = 0; !backupM3u8 && orderIndex < playerTypeOrder.length; orderIndex++) {
-                const playerTypeIndex = playerTypeOrder[orderIndex];
-                const isLastPlayerType = orderIndex >= playerTypeOrder.length - 1;
-                const playerType = BackupPlayerTypes[playerTypeIndex];
-                const realPlayerType = playerType.replace('-CACHED', '');
-                const isFullyCachedPlayerType = playerType != realPlayerType;
-                if (!isLastPlayerType && !isDoingMinimalRequests && streamInfo.BackupPlayerTypeAdsUntil[playerType] > Date.now()) {
-                    // This player type was just serving ads too, don't spend this poll's time budget re-checking it
-                    continue;
-                }
-                for (let i = 0; i < 2; i++) {
-                    // This caches the m3u8 if it doesn't have ads. If the already existing cache has ads it fetches a new version (second loop)
-                    let isFreshM3u8 = false;
-                    let encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType];
-                    if (!encodingsM3u8) {
-                        isFreshM3u8 = true;
-                        // Fetch the backup encodings (access token + usher). If this is slow we stop waiting on it (so the playlist isn't blocked),
-                        // but the request keeps running in the background and fills the cache for the next playlist poll (~2s later).
-                        // Abandoning slow requests outright caused every poll to fall back to ad stripping (black screen / buffering).
-                        const pendingEncodings = getBackupEncodings(playerType);
-                        const waitTime = Math.max(0, Math.min(BackupRequestTimeout, backupSearchDeadline - Date.now()));
-                        encodingsM3u8 = await Promise.race([
-                            pendingEncodings,
-                            new Promise((resolve) => setTimeout(() => resolve(null), waitTime))
-                        ]);
-                    }
-                    if (encodingsM3u8) {
-                        try {
-                            const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);
-                            const streamM3u8Response = streamM3u8Url ? await fetchTextWithTimeout(realFetch, streamM3u8Url, BackupRequestTimeout) : { status: 0, text: null };
-                            if (streamM3u8Response.status == 200) {
-                                const m3u8Text = streamM3u8Response.text;
-                                if (m3u8Text) {
-                                    if (playerType == FallbackPlayerType) {
-                                        fallbackM3u8 = m3u8Text;
-                                    }
-                                    const hasAds = m3u8Text.includes(AdSignifier);
-                                    if ((!hasAds && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && isLastPlayerType)) {
-                                        backupPlayerType = playerType;
-                                        backupM3u8 = m3u8Text;
-                                        break;
-                                    }
-                                    if (hasAds && (i > 0 || isFreshM3u8)) {
-                                        // Fresh encodings still have ads, skip this player type for a while so other types get checked first
-                                        streamInfo.BackupPlayerTypeAdsUntil[playerType] = Date.now() + BackupPlayerTypeAdsSkipTime;
-                                    }
-                                    if (isFullyCachedPlayerType) {
-                                        break;
-                                    }
-                                    if (isDoingMinimalRequests) {
-                                        backupPlayerType = playerType;
-                                        backupM3u8 = m3u8Text;
-                                        break;
-                                    }
-                                }
-                            }
-                        } catch (err) {}
-                    }
-                    streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
-                    if (isFreshM3u8) {
-                        break;
-                    }
-                }
-            }
-            if (!backupM3u8 && fallbackM3u8) {
-                backupPlayerType = FallbackPlayerType;
-                backupM3u8 = fallbackM3u8;
-            }
-            if (backupM3u8) {
-                textStr = backupM3u8;
-                if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
-                    streamInfo.ActiveBackupPlayerType = backupPlayerType;
-                    console.log(`Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType})`);
+            } else {
+                // No usable backup right now. Stay on the main playlist with its ads blanked rather than serving a backup which also has ads:
+                // the player keeps its place in the stream and picks up by itself as soon as the live segments return.
+                streamInfo.ActiveBackupPlayerType = null;
+                const status = BackupPlayerTypes.map((x) => x + '=' + (streamInfo.BackupStatus[x] || 'loading')).join(', ') + ', recording=' + (streamInfo.Recording?.Status || 'off');
+                if (mainInfo.HasAds && streamInfo.HoldingMainReason != status) {
+                    streamInfo.HoldingMainReason = status;
+                    console.log(`Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (nothing ad-free to play: ${status})`);
                 }
             }
             // TODO: Improve hevc stripping. It should always strip when there is a codec mismatch (both ways)
@@ -690,7 +871,11 @@
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.NumStrippedAdSegments = 0;
             streamInfo.ActiveBackupPlayerType = null;
-            streamInfo.BackupPlayerTypeAdsUntil = [];
+            streamInfo.BackupSessions = Object.create(null);
+            streamInfo.BackupStatus = Object.create(null);
+            streamInfo.HoldingMainReason = null;
+            streamInfo.HasReloadedForBackup = false;
+            streamInfo.Recording = null;
             if (streamInfo.IsUsingModifiedM3U8 || ReloadPlayerAfterAd) {
                 streamInfo.IsUsingModifiedM3U8 = false;
                 streamInfo.LastPlayerReload = Date.now();
@@ -708,8 +893,14 @@
             isMidroll: streamInfo.IsMidroll,
             hasAds: streamInfo.IsShowingAd,
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
-            numStrippedAdSegments: streamInfo.NumStrippedAdSegments
+            numStrippedAdSegments: streamInfo.NumStrippedAdSegments,
+            isUsingRecording: streamInfo.ActiveBackupPlayerType === 'recording'
         });
+        const servedInfo = getPlaylistInfo(textStr);
+        streamInfo.ServedEndSequence = servedInfo.EndSequence + servedInfo.NumPrefetch;
+        if (!servedInfo.HasAds) {
+            streamInfo.PlayerEndSequence = servedInfo.EndSequence;
+        }
         return textStr;
     }
     function parseAttributes(str) {
@@ -724,14 +915,14 @@
                 return [key, Number.isNaN(num) ? value.startsWith('"') ? JSON.parse(value) : value : num];
             }));
     }
-    function getAccessToken(channelName, playerType) {
+    function getAccessToken(channelName, playerType, signedOut, videoID) {
         const body = {
             operationName: 'PlaybackAccessToken',
             variables: {
-                isLive: true,
+                isLive: !videoID,
                 login: channelName,
-                isVod: false,
-                vodID: "",
+                isVod: !!videoID,
+                vodID: videoID || '',
                 playerType: playerType,
                 platform: playerType == 'autoplay' ? 'android' : 'web'
             },
@@ -742,18 +933,26 @@
                 }
             }
         };
-        return gqlRequest(body, playerType);
+        return gqlRequest(body, signedOut);
     }
-    function gqlRequest(body, playerType) {
-        if (!GQLDeviceID) {
-            GQLDeviceID = '';
+    function gqlRequest(body, signedOut) {
+        const createDeviceID = () => {
+            let deviceID = '';
             const dcharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
             const dcharactersLength = dcharacters.length;
             for (let i = 0; i < 32; i++) {
-                GQLDeviceID += dcharacters.charAt(Math.floor(Math.random() * dcharactersLength));
+                deviceID += dcharacters.charAt(Math.floor(Math.random() * dcharactersLength));
             }
-        }
-        let headers = {
+            return deviceID;
+        };
+        GQLDeviceID = GQLDeviceID || createDeviceID();
+        SignedOutDeviceID = SignedOutDeviceID || createDeviceID();
+        const headers = signedOut ? {
+            // Nothing which links the request to the account or the session of the page
+            'Client-ID': ClientID,
+            'X-Device-Id': SignedOutDeviceID,
+            ...(ClientVersion && {'Client-Version': ClientVersion})
+        } : {
             'Client-ID': ClientID,
             'X-Device-Id': GQLDeviceID,
             'Authorization': AuthorizationHeader,
@@ -916,7 +1115,7 @@
             if (adBlockDiv != null) {
                 isActivelyStrippingAds = !!data.isStrippingAdSegments;
                 lastStrippingUpdateTime = Date.now();
-                adBlockDiv.P.textContent = 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '');// + (data.numStrippedAdSegments > 0 ? ` (${data.numStrippedAdSegments})` : '');
+                adBlockDiv.P.textContent = 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : data.isUsingRecording ? ' (slightly behind live)' : '');// + (data.numStrippedAdSegments > 0 ? ` (${data.numStrippedAdSegments})` : '');
                 adBlockDiv.style.display = data.hasAds && playerBufferState.isLive ? 'block' : 'none';
             }
         }
